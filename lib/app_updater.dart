@@ -1,7 +1,8 @@
 /// Self-update for sideloaded Android apps, extracted from opsurface's
 /// lib/update (#57, #62, #263) so every fleet app gets the same checked path:
 /// fetch `latest.json`, compare the compiled-in build ordinal, download,
-/// verify sha256 in memory, write only a verified APK, hand it to Android.
+/// verify sha256 in memory, write only a verified APK, check its package,
+/// versionCode and signers against the running app, hand it to Android.
 ///
 /// The app supplies its manifest URLs and its running ordinal; nothing here
 /// knows an app name, a host list or a state-management library.
@@ -23,6 +24,33 @@ class UpdateException implements Exception {
 
   @override
   String toString() => message;
+}
+
+/// Why Android-side verification refused a downloaded APK.
+enum ApkRejection {
+  /// The archive's signer set is not the running app's, and its rotation
+  /// lineage does not contain the running app's signer.
+  signerMismatch,
+
+  /// The archive is another package.
+  packageMismatch,
+
+  /// The archive's versionCode is not higher than the running app's.
+  notNewer,
+
+  /// Android could not parse the archive or read its signers.
+  unreadable,
+
+  /// Verification itself failed (an exception, or no native handler).
+  error,
+}
+
+/// A downloaded APK that passed its sha256 but not the signer, package or
+/// version check. The file has already been deleted.
+class ApkVerificationException extends UpdateException {
+  ApkVerificationException(this.reason, [this.detail]) : super('APK refused (${reason.name})${detail == null ? '' : ': $detail'}');
+  final ApkRejection reason;
+  final String? detail;
 }
 
 /// `<dist root>/latest.json`.
@@ -125,7 +153,7 @@ class UpdateChecker {
 enum UpdateStage { idle, downloading, verifying, launching, handedOff, failed }
 
 class UpdateProgress {
-  const UpdateProgress({required this.stage, this.received = 0, this.total, this.message});
+  const UpdateProgress({required this.stage, this.received = 0, this.total, this.message, this.error});
   static const UpdateProgress idle = UpdateProgress(stage: UpdateStage.idle);
 
   final UpdateStage stage;
@@ -134,6 +162,10 @@ class UpdateProgress {
 
   /// Set on [UpdateStage.failed]: the reason in plain words.
   final String? message;
+
+  /// Set on [UpdateStage.failed] when the failure is typed, e.g. an
+  /// [ApkVerificationException] naming its [ApkRejection].
+  final UpdateException? error;
 
   /// Null is indeterminate.
   double? get fraction {
@@ -149,7 +181,8 @@ class UpdateProgress {
 
 /// Downloads, verifies and hands off. The APK is buffered in memory and only
 /// written once its digest matches, so an unverified APK never exists as a
-/// file anything else could be pointed at.
+/// file anything else could be pointed at. The written file is then checked
+/// natively (package, versionCode, signers) and deleted unless it passes.
 class UpdateInstaller {
   UpdateInstaller({http.Client? httpClient, this.appLabel = 'this app'}) : _http = httpClient ?? http.Client();
 
@@ -183,6 +216,11 @@ class UpdateInstaller {
         return;
       }
       final File apk = await _write(bytes, info);
+      final ApkVerificationException? refused = await _verify(apk);
+      if (refused != null) {
+        yield UpdateProgress(stage: UpdateStage.failed, message: refused.message, error: refused);
+        return;
+      }
       yield const UpdateProgress(stage: UpdateStage.launching);
       final bool launched = await channel.invokeMethod<bool>('installApk', <String, Object?>{'path': apk.path}) ?? false;
       if (!launched) {
@@ -194,6 +232,23 @@ class UpdateInstaller {
     } on Object catch (e) {
       yield UpdateProgress(stage: UpdateStage.failed, message: '$e');
     }
+  }
+
+  /// Null when the APK may be handed off. Fails closed: a refusal, a
+  /// platform error or a missing handler all delete the file.
+  Future<ApkVerificationException?> _verify(File apk) async {
+    ApkVerificationException? refused;
+    try {
+      final Map<Object?, Object?>? r = await channel.invokeMethod<Map<Object?, Object?>>('verifyApk', <String, Object?>{'path': apk.path});
+      if (r != null) {
+        final Object? reason = r['reason'];
+        refused = ApkVerificationException(ApkRejection.values.firstWhere((ApkRejection v) => v.name == reason, orElse: () => ApkRejection.error), r['detail'] as String?);
+      }
+    } on Object catch (e) {
+      refused = ApkVerificationException(ApkRejection.error, '$e');
+    }
+    if (refused != null && apk.existsSync()) await apk.delete();
+    return refused;
   }
 
   Future<File> _write(Uint8List bytes, UpdateInfo info) async {
