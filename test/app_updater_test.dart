@@ -131,6 +131,28 @@ void main() {
         expectRefused(await installWith(() async => throw MissingPluginException()), ApkRejection.error);
       });
 
+      test('verify is public for callers that install a prefetched APK themselves', () async {
+        final File f = File('${cache.path}/app_updater/prefetched.apk')..createSync(recursive: true);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async => <String, String>{'reason': 'notNewer'});
+        final ApkVerificationException? refused = await UpdateInstaller.verify(f);
+        expect(refused?.reason, ApkRejection.notNewer);
+        expect(f.existsSync(), isFalse);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async => null);
+        final File g = File('${cache.path}/app_updater/ok.apk')..createSync(recursive: true);
+        expect(await UpdateInstaller.verify(g), isNull);
+        expect(g.existsSync(), isTrue);
+      });
+
+      test('a native installApk refusal of an unverified file fails the install', () async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async {
+          calls.add(call);
+          return switch (call.method) { 'cacheDir' => cache.path, 'verifyApk' => null, _ => throw PlatformException(code: 'unverified', message: 'has not passed verifyApk') };
+        });
+        final List<UpdateProgress> seen = await UpdateInstaller(httpClient: MockClient((http.Request r) async => http.Response.bytes(apk, 200))).install(UpdateInfo.fromJson(manifest())).toList();
+        expect(seen.last.stage, UpdateStage.failed);
+        expect(seen.last.message, contains('has not passed verifyApk'));
+      });
+
       test('a malformed native answer fails closed', () async {
         expectRefused(await installWith(() async => true), ApkRejection.error);
       });

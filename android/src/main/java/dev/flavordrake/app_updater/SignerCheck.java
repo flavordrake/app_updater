@@ -49,6 +49,15 @@ final class SignerCheck {
     return Reason.SIGNER_MISMATCH;
   }
 
+  /**
+   * The signer set to compare: signingInfo's when Android returned one, else
+   * the legacy GET_SIGNATURES array (API 28-29 can leave an archive's
+   * signingInfo null). Null when neither is present, which decide() refuses.
+   */
+  static byte[][] pick(byte[][] fromSigningInfo, byte[][] fromSignatures) {
+    return fromSigningInfo != null ? fromSigningInfo : fromSignatures;
+  }
+
   private static boolean isEmpty(byte[][] certs) {
     if (certs == null || certs.length == 0) return true;
     for (byte[] c : certs) if (c == null || c.length == 0) return true;

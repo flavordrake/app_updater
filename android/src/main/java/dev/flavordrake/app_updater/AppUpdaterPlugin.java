@@ -8,6 +8,8 @@ import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 
 import androidx.annotation.NonNull;
@@ -16,6 +18,8 @@ import androidx.core.content.FileProvider;
 import java.io.File;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.common.MethodCall;
@@ -29,11 +33,28 @@ import io.flutter.plugin.common.MethodChannel;
  * SECURITY: the only input from Dart is a path, and it must resolve inside
  * cache/app_updater/; anything else is refused before the provider sees it.
  * verifyApk refuses an archive whose package, versionCode or signers do not
- * follow from the running app, and deletes it.
+ * follow from the running app, and deletes it; installApk hands off only a
+ * file whose bytes passed verifyApk in this process, so the gate does not
+ * depend on the Dart caller. Both read whole APKs, so they run off the main
+ * thread and reply on it.
  */
 public class AppUpdaterPlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
   private MethodChannel channel;
   private Context context;
+  private final VerifiedApks verified = new VerifiedApks();
+  private final ExecutorService worker = Executors.newSingleThreadExecutor();
+  private final Handler main = new Handler(Looper.getMainLooper());
+
+  /** installApk's refusal of a file that has not passed verifyApk. */
+  private static final class UnverifiedException extends Exception {
+    UnverifiedException(String message) {
+      super(message);
+    }
+  }
+
+  private interface Work {
+    Object run() throws Exception;
+  }
 
   @Override
   public void onAttachedToEngine(@NonNull FlutterPluginBinding binding) {
@@ -55,15 +76,33 @@ public class AppUpdaterPlugin implements FlutterPlugin, MethodChannel.MethodCall
       case "cacheDir":
         result.success(context.getCacheDir().getAbsolutePath());
         break;
-      case "verifyApk":
-        result.success(verifyApk(call.argument("path")));
+      case "verifyApk": {
+        String path = call.argument("path");
+        background(result, () -> verifyApk(path));
         break;
-      case "installApk":
-        result.success(installApk(call.argument("path")));
+      }
+      case "installApk": {
+        String path = call.argument("path");
+        background(result, () -> installApk(path));
         break;
+      }
       default:
         result.notImplemented();
     }
+  }
+
+  /** Runs [work] on the worker thread and answers on the main thread, as the channel requires. */
+  private void background(MethodChannel.Result result, Work work) {
+    worker.execute(() -> {
+      try {
+        Object value = work.run();
+        main.post(() -> result.success(value));
+      } catch (UnverifiedException e) {
+        main.post(() -> result.error("unverified", e.getMessage(), null));
+      } catch (Throwable e) {
+        main.post(() -> result.error("error", e.toString(), null));
+      }
+    });
   }
 
   /**
@@ -92,6 +131,7 @@ public class AppUpdaterPlugin implements FlutterPlugin, MethodChannel.MethodCall
           reason = SignerCheck.decide(
               installed.packageName, versionCode(installed), signers(installed),
               archive.packageName, versionCode(archive), signers(archive), history(archive));
+          if (reason == null) verified.record(new File(path));
           detail = reason == null ? null : archive.packageName + " versionCode " + versionCode(archive)
               + " against installed " + installed.packageName + " versionCode " + versionCode(installed);
         }
@@ -114,10 +154,15 @@ public class AppUpdaterPlugin implements FlutterPlugin, MethodChannel.MethodCall
     return apk.getCanonicalPath().startsWith(root.getCanonicalPath() + File.separator);
   }
 
-  /** The running app when [archivePath] is null, else the archive; signing certificates on 28+, signatures before. */
+  /**
+   * The running app when [archivePath] is null, else the archive. Legacy
+   * signatures are always requested: API 28-29 can return an archive with a
+   * null signingInfo, and signers() then falls back to them.
+   */
   @SuppressWarnings("deprecation")
   private PackageInfo packageInfo(PackageManager pm, String archivePath) throws PackageManager.NameNotFoundException {
-    int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+    int flags = PackageManager.GET_SIGNATURES;
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) flags |= PackageManager.GET_SIGNING_CERTIFICATES;
     return archivePath == null ? pm.getPackageInfo(context.getPackageName(), flags) : pm.getPackageArchiveInfo(archivePath, flags);
   }
 
@@ -126,18 +171,15 @@ public class AppUpdaterPlugin implements FlutterPlugin, MethodChannel.MethodCall
     return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? info.getLongVersionCode() : info.versionCode;
   }
 
-  /** The current signer set; null when Android returned none. */
+  /** The current signer set (signingInfo's, else legacy signatures); null when Android returned none. */
   @SuppressWarnings("deprecation")
   private static byte[][] signers(PackageInfo info) {
-    Signature[] sigs;
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    byte[][] fromSigningInfo = null;
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && info.signingInfo != null) {
       SigningInfo si = info.signingInfo;
-      if (si == null) return null;
-      sigs = si.hasMultipleSigners() ? si.getApkContentsSigners() : currentOf(si.getSigningCertificateHistory());
-    } else {
-      sigs = info.signatures;
+      fromSigningInfo = bytes(si.hasMultipleSigners() ? si.getApkContentsSigners() : currentOf(si.getSigningCertificateHistory()));
     }
-    return bytes(sigs);
+    return SignerCheck.pick(fromSigningInfo, bytes(info.signatures));
   }
 
   /** The rotation lineage, empty when there is none to honour. */
@@ -161,15 +203,22 @@ public class AppUpdaterPlugin implements FlutterPlugin, MethodChannel.MethodCall
     return out;
   }
 
-  /** False when the install cannot start; the owner is sent to the unknown-apps grant screen. */
-  private boolean installApk(String path) {
+  /**
+   * False when the install cannot start; the owner is sent to the
+   * unknown-apps grant screen. Throws UnverifiedException (and deletes the
+   * file) when its bytes did not pass verifyApk in this process.
+   */
+  private boolean installApk(String path) throws UnverifiedException {
     if (path == null) return false;
     File apk = new File(path);
-    File root = new File(context.getCacheDir(), "app_updater");
     try {
-      if (!apk.getCanonicalPath().startsWith(root.getCanonicalPath() + File.separator)) return false;
+      if (!insideUpdaterCache(apk)) return false;
     } catch (java.io.IOException e) {
       return false;
+    }
+    if (!verified.isVerified(apk)) {
+      apk.delete();
+      throw new UnverifiedException(path + " has not passed verifyApk; call UpdateInstaller.verify first");
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.getPackageManager().canRequestPackageInstalls()) {
       context.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + context.getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

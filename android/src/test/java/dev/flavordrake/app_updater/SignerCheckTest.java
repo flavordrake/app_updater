@@ -82,4 +82,25 @@ public class SignerCheckTest {
     assertEquals("unreadable", SignerCheck.Reason.UNREADABLE.wire);
     assertEquals("error", SignerCheck.Reason.ERROR.wire);
   }
+
+  @Test
+  public void signingInfoSignersWinWhenPresent() {
+    byte[][] picked = SignerCheck.pick(certs(B), certs(A));
+    assertEquals(1, picked.length);
+    assertEquals(B, picked[0]);
+  }
+
+  @Test
+  public void aNullSigningInfoFallsBackToLegacySignatures() {
+    // API 28-29 can return a null signingInfo for an archive; the legacy
+    // signatures from GET_SIGNATURES then carry the decision.
+    byte[][] archive = SignerCheck.pick(null, certs(A_COPY));
+    assertNull(SignerCheck.decide(PKG, 7, certs(A), PKG, 8, archive, NONE));
+    assertEquals(SignerCheck.Reason.SIGNER_MISMATCH, SignerCheck.decide(PKG, 7, certs(A), PKG, 8, SignerCheck.pick(null, certs(B)), NONE));
+  }
+
+  @Test
+  public void neitherSourceIsUnreadable() {
+    assertEquals(SignerCheck.Reason.UNREADABLE, SignerCheck.decide(PKG, 7, certs(A), PKG, 8, SignerCheck.pick(null, null), NONE));
+  }
 }

@@ -216,7 +216,7 @@ class UpdateInstaller {
         return;
       }
       final File apk = await _write(bytes, info);
-      final ApkVerificationException? refused = await _verify(apk);
+      final ApkVerificationException? refused = await verify(apk);
       if (refused != null) {
         yield UpdateProgress(stage: UpdateStage.failed, message: refused.message, error: refused);
         return;
@@ -234,9 +234,12 @@ class UpdateInstaller {
     }
   }
 
-  /// Null when the APK may be handed off. Fails closed: a refusal, a
-  /// platform error or a missing handler all delete the file.
-  Future<ApkVerificationException?> _verify(File apk) async {
+  /// Null when the APK at [apk] (under the cache dir's `app_updater/`) may
+  /// be handed off. Fails closed: a refusal, a platform error or a missing
+  /// handler all delete the file. [install] calls it; a caller that hands a
+  /// prefetched APK to `installApk` itself must call it first, because the
+  /// native side refuses any file whose bytes have not passed it.
+  static Future<ApkVerificationException?> verify(File apk) async {
     ApkVerificationException? refused;
     try {
       final Map<Object?, Object?>? r = await channel.invokeMethod<Map<Object?, Object?>>('verifyApk', <String, Object?>{'path': apk.path});

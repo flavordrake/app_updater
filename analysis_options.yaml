@@ -1,0 +1,4 @@
+analyzer:
+  exclude:
+    # Device-only test, run inside a host app by tool/device-verify-test.sh.
+    - tool/device/**
