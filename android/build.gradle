@@ -17,8 +17,16 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    testOptions {
+        unitTests.all {
+            testLogging { events 'passed', 'failed' }
+        }
+    }
 }
 
 dependencies {
     implementation 'androidx.core:core:1.15.0'
+    // SignerCheck is pure Java, so plain JUnit covers it without Robolectric.
+    testImplementation 'junit:junit:4.13.2'
 }

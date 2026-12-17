@@ -73,6 +73,8 @@ void main() {
       final String path = calls.firstWhere((MethodCall c) => c.method == 'installApk').arguments['path'] as String;
       expect(path, startsWith('${cache.path}/app_updater/'));
       expect(File(path).readAsBytesSync(), apk);
+      expect(calls.map((MethodCall c) => c.method), <String>['cacheDir', 'verifyApk', 'installApk']);
+      expect(calls[1].arguments['path'], path);
     });
 
     test('a digest mismatch fails and nothing is written or handed off', () async {
@@ -80,16 +82,80 @@ void main() {
       final List<UpdateProgress> seen = await i.install(UpdateInfo.fromJson(manifest())).toList();
       expect(seen.last.stage, UpdateStage.failed);
       expect(seen.last.message, contains('checksum mismatch'));
-      expect(calls.where((MethodCall c) => c.method == 'installApk'), isEmpty);
+      expect(calls.where((MethodCall c) => c.method == 'installApk' || c.method == 'verifyApk'), isEmpty);
       expect(Directory('${cache.path}/app_updater').existsSync(), isFalse);
     });
 
     test('a refused hand-off deletes the APK and says what to grant', () async {
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async => call.method == 'cacheDir' ? cache.path : false);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async => switch (call.method) { 'cacheDir' => cache.path, 'verifyApk' => null, _ => false });
       final UpdateInstaller i = UpdateInstaller(httpClient: MockClient((http.Request r) async => http.Response.bytes(apk, 200)), appLabel: 'mobiharness');
       final List<UpdateProgress> seen = await i.install(UpdateInfo.fromJson(manifest())).toList();
       expect(seen.last.message, contains('allow mobiharness to install unknown apps'));
       expect(Directory('${cache.path}/app_updater').listSync(), isEmpty);
+    });
+
+    group('signer check', () {
+      Future<List<UpdateProgress>> installWith(Future<Object?> Function() verify) {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async {
+          calls.add(call);
+          return switch (call.method) { 'cacheDir' => cache.path, 'verifyApk' => verify(), 'installApk' => true, _ => null };
+        });
+        return UpdateInstaller(httpClient: MockClient((http.Request r) async => http.Response.bytes(apk, 200))).install(UpdateInfo.fromJson(manifest())).toList();
+      }
+
+      void expectRefused(List<UpdateProgress> seen, ApkRejection reason) {
+        expect(seen.last.stage, UpdateStage.failed);
+        expect(seen.last.error, isA<ApkVerificationException>().having((ApkVerificationException e) => e.reason, 'reason', reason));
+        expect(seen.last.message, contains(reason.name));
+        expect(calls.where((MethodCall c) => c.method == 'installApk'), isEmpty);
+        expect(Directory('${cache.path}/app_updater').listSync(), isEmpty, reason: 'a refused APK is deleted');
+      }
+
+      for (final ApkRejection reason in ApkRejection.values) {
+        test('a native ${reason.name} refusal fails typed, deletes the APK and never hands off', () async {
+          final List<UpdateProgress> seen = await installWith(() async => <String, String>{'reason': reason.name, 'detail': 'why'});
+          expectRefused(seen, reason);
+          expect((seen.last.error! as ApkVerificationException).detail, 'why');
+        });
+      }
+
+      test('an unknown native reason fails closed as error', () async {
+        expectRefused(await installWith(() async => <String, String>{'reason': 'somethingNew'}), ApkRejection.error);
+      });
+
+      test('a platform exception during verification fails closed', () async {
+        expectRefused(await installWith(() async => throw PlatformException(code: 'boom')), ApkRejection.error);
+      });
+
+      test('a host without the verifyApk handler fails closed', () async {
+        expectRefused(await installWith(() async => throw MissingPluginException()), ApkRejection.error);
+      });
+
+      test('verify is public for callers that install a prefetched APK themselves', () async {
+        final File f = File('${cache.path}/app_updater/prefetched.apk')..createSync(recursive: true);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async => <String, String>{'reason': 'notNewer'});
+        final ApkVerificationException? refused = await UpdateInstaller.verify(f);
+        expect(refused?.reason, ApkRejection.notNewer);
+        expect(f.existsSync(), isFalse);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async => null);
+        final File g = File('${cache.path}/app_updater/ok.apk')..createSync(recursive: true);
+        expect(await UpdateInstaller.verify(g), isNull);
+        expect(g.existsSync(), isTrue);
+      });
+
+      test('a native installApk refusal of an unverified file fails the install', () async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(UpdateInstaller.channel, (MethodCall call) async {
+          calls.add(call);
+          return switch (call.method) { 'cacheDir' => cache.path, 'verifyApk' => null, _ => throw PlatformException(code: 'unverified', message: 'has not passed verifyApk') };
+        });
+        final List<UpdateProgress> seen = await UpdateInstaller(httpClient: MockClient((http.Request r) async => http.Response.bytes(apk, 200))).install(UpdateInfo.fromJson(manifest())).toList();
+        expect(seen.last.stage, UpdateStage.failed);
+        expect(seen.last.message, contains('has not passed verifyApk'));
+      });
+
+      test('a malformed native answer fails closed', () async {
+        expectRefused(await installWith(() async => true), ApkRejection.error);
+      });
     });
   });
 }
